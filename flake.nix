@@ -16,55 +16,45 @@
       system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
+        python = pkgs.python3;
+        dependencies = ps: [
+          ps.tqdm
+          ps.unidecode
+          ps.m3u8
+          ps.ffmpy
+        ];
+        mixxx-db-tools = python.pkgs.buildPythonApplication {
+          pname = "mixxx-db-tools";
+          version = "0.1.0";
+          pyproject = true;
+          src = ./.;
+          build-system = [ python.pkgs.setuptools ];
+          dependencies = dependencies python.pkgs;
+          nativeCheckInputs = [ python.pkgs.pytestCheckHook ];
+          pythonImportsCheck = [ "mixxx_db_tools" ];
+          # `export --compat` runs ffmpeg; prefer the one already on PATH.
+          makeWrapperArgs = [
+            "--suffix PATH : ${pkgs.lib.makeBinPath [ pkgs.ffmpeg ]}"
+          ];
+          meta.mainProgram = "mixxx-db";
+        };
+        devPython = python.withPackages (ps: dependencies ps ++ [ ps.pytest ]);
       in
       {
+        packages.default = mixxx-db-tools;
+
         devShells.default = pkgs.mkShell {
-          buildInputs = [
+          packages = [
             pkgs.sqlitebrowser
-            (pkgs.python3.withPackages (
-              ps: with ps; [
-                tqdm
-                unidecode
-                m3u8
-                ffmpy
-              ]
-            ))
+            devPython
+            # Runs the package from the working tree, so edits apply at once.
+            (pkgs.writeShellScriptBin "mixxx-db" ''
+              exec ${devPython}/bin/python -m mixxx_db_tools "$@"
+            '')
           ];
           shellHook = ''
-            export REPO_ROOT=`dirname ${toString ./default.nix}`
+            export PYTHONPATH="$(git rev-parse --show-toplevel)/src''${PYTHONPATH:+:$PYTHONPATH}"
             export PYTHONIOENCODING=utf8
-            addToSearchPath PATH "$REPO_ROOT"
-
-            function make-unique() {
-                name=$1
-                if [[ -e $name || -L $name ]]
-                then
-                    i=0
-                    while [[ -e $name-$i || -L $name-$i ]] ; do
-                        let i++
-                    done
-                    name=$name-$i
-                fi
-                echo $name
-            }
-
-            function save() {
-                cp ~/.mixxx/mixxxdb.sqlite ./mixxxdb.sqlite.backup && \
-                cp ./mixxxdb.fixed.sqlite ~/.mixxx/mixxxdb.sqlite
-            }
-            function load() {
-                cp ~/.mixxx/mixxxdb.sqlite ./mixxxdb.sqlite
-            }
-            function restore() {
-                cp ./mixxxdb.sqlite.backup ~/.mixxx/mixxxdb.sqlite
-            }
-            function next() {
-                cp ./mixxxdb.fixed.sqlite ./mixxxdb.sqlite
-            }
-
-            function backup() {
-                cp ./mixxxdb.sqlite "$(make-unique "./mixxxdb.sqlite.backup.$(date '+%Y-%m-%d')")"
-            }
           '';
         };
       }

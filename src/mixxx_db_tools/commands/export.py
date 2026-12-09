@@ -1,45 +1,49 @@
-#!/usr/bin/env python
-#
-# Copyright (C) 2018 Juan Pedro Bolivar Puente
-#
-# This is free software: you can redistribute it and/or modify
-# it under the terms of the MIT License, as detailed in the LICENSE
-# file located at the root of this source code distribution,
-# or here: <https://github.com/arximboldi/lager/blob/master/LICENSE>
-#
+"""Copy all visible playlists and their tracks to a folder.
 
-# export.py
-# ---------
+Tracks go to `<folder>/tracks`, named `artist__title__bpm__id`, and playlists
+to `<folder>/playlists` as PLS files.  Files in those folders that are no
+longer part of the export are removed.  The database is only read.
+"""
 
-import logging
-import sqlite3
-import os.path
-import re
-import sys
-import shutil
-import pathlib
-import unicodedata
-import subprocess
-import ffmpy
 import itertools
+import logging
+import os
+import pathlib
+import re
+import shutil
+import unicodedata
 
+import ffmpy
 from unidecode import unidecode
 
 logger = logging.getLogger(__name__)
 
-EXPORT_FOLDER=pathlib.Path('/home/raskolnikov/sync/music-export')
-EXPORT_FOLDER_COMPAT=pathlib.Path('/home/raskolnikov/sync/music-export')
+DEFAULT_FOLDER = pathlib.Path.home() / 'sync' / 'music-export'
+
+
+def configure(parser):
+    parser.add_argument(
+        "--to", type=pathlib.Path, default=DEFAULT_FOLDER, metavar="FOLDER",
+        help=f"export folder (default: {DEFAULT_FOLDER})",
+    )
+    parser.add_argument(
+        "--compat", action="store_true",
+        help="convert tracks to MP3 for older players",
+    )
+
+
+def run(ctx, args):
+    settings = Settings(args.to, args.compat)
+    with ctx.read() as db:
+        export(settings, db)
+
 
 class Settings:
-    # When compat is True, we will convert files to mp3 for
-    # compatibility with older players
-    compat = False
-    path = None
-    tracks = None
-    plists = None
-    def __init__(self, compat = False):
+    def __init__(self, path, compat):
+        # When compat is True, files are converted to mp3 for
+        # compatibility with older players
         self.compat = compat
-        self.path = EXPORT_FOLDER_COMPAT if compat else EXPORT_FOLDER
+        self.path = path
         self.tracks = self.path / 'tracks'
         self.plists = self.path / 'playlists'
         self.tracks.mkdir(parents=True, exist_ok=True)
@@ -92,6 +96,7 @@ def sanitize_filename(filename):
             filename = "__"
     return filename
 
+
 def create_playlist(filenames):
     """Create a PLS playlist from filenames."""
     yield '[playlist]\n\n'
@@ -110,6 +115,7 @@ def create_playlist(filenames):
         'NumberOfEntries=%d\n'
         'Version=2\n'
     ) % num
+
 
 def export_file(settings, db, tid, file_db):
     # if we already copied this file, just return the target location
@@ -162,12 +168,9 @@ def export_file(settings, db, tid, file_db):
                 shutil.copyfile(src_file, dst_file)
         except FileNotFoundError:
             logger.warning("file not found: %s", src_file)
-        except:
+        except BaseException:
             logger.error("error while copying file: %s", dst_file)
-            try:
-                os.remove(dst_file)
-            except:
-                pass
+            dst_file.unlink(missing_ok=True)
             raise
 
     file_db[('track', tid)] = dst_file
@@ -204,11 +207,7 @@ def export_playlist(settings, db, pid, name, file_db):
     return playlist_file
 
 
-def main(compat = False):
-    logging.basicConfig(stream=sys.stderr, level=logging.INFO)
-
-    db = sqlite3.connect('./mixxxdb.sqlite')
-    settings = Settings(compat)
+def export(settings, db):
     old_files = [
         f for f in itertools.chain(
             settings.tracks.iterdir(),
@@ -226,12 +225,9 @@ def main(compat = False):
     for pid, name in playlists:
         export_playlist(settings, db, pid, name, file_db)
 
-    new_files=set(file_db.values())
+    new_files = set(file_db.values())
     logger.info("cleaning up old files")
     for f in old_files:
         if f not in new_files:
             logger.debug("removing old file: %s", f)
             os.remove(f)
-
-if __name__ == '__main__':
-    main()

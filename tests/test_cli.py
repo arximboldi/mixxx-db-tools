@@ -1,0 +1,209 @@
+import shutil
+import sqlite3
+import subprocess
+import time
+from contextlib import closing
+
+import pytest
+
+from mixxx_db_tools import backups, cli, database
+from mixxx_db_tools.commands import dedup
+
+SCHEMA = '''
+CREATE TABLE track_locations (id INTEGER PRIMARY KEY, location TEXT, fs_deleted INTEGER DEFAULT 0);
+CREATE TABLE library (id INTEGER PRIMARY KEY, location INTEGER, artist TEXT, title TEXT,
+                      bpm REAL, cuepoint REAL, timesplayed INTEGER, rating INTEGER);
+CREATE TABLE Playlists (id INTEGER PRIMARY KEY, name TEXT, position INTEGER, hidden INTEGER DEFAULT 0,
+                        date_created TEXT, date_modified TEXT);
+CREATE TABLE PlaylistTracks (id INTEGER PRIMARY KEY, playlist_id INTEGER, track_id INTEGER,
+                             position INTEGER, pl_datetime_added TEXT);
+CREATE TABLE crate_tracks (crate_id INTEGER, track_id INTEGER);
+CREATE TABLE cues (id INTEGER PRIMARY KEY, track_id INTEGER);
+CREATE TABLE track_analysis (id INTEGER PRIMARY KEY, track_id INTEGER);
+
+INSERT INTO track_locations VALUES (1, '/music/kept.flac', 0), (2, '/music/gone.flac', 1);
+INSERT INTO library VALUES (10, 1, 'A', 'Kept', 120.0, 0, 3, 0),
+                           (11, 1, 'A', 'Kept', 119.7, 5, 1, 4);
+INSERT INTO Playlists VALUES (1, 'set', 0, 0, NULL, NULL);
+INSERT INTO PlaylistTracks VALUES (1, 1, 11, 1, NULL);
+'''
+
+
+real_mixxx_running = database.mixxx_running
+
+
+@pytest.fixture(autouse=True)
+def mixxx_closed(monkeypatch):
+    monkeypatch.setattr(database, "mixxx_running", lambda: False)
+
+
+def make_db(path):
+    with closing(sqlite3.connect(path)) as con:
+        con.executescript(SCHEMA)
+    return path
+
+
+@pytest.fixture
+def db(tmp_path):
+    return make_db(tmp_path / "mixxxdb.sqlite")
+
+
+@pytest.fixture
+def mixxx_db(db, tmp_path):
+    backup_dir = tmp_path / "backups"
+
+    def run(*argv):
+        return cli.main(["--db", str(db), "--backup-dir", str(backup_dir), *argv])
+
+    run.backup_dir = backup_dir
+    run.backups = lambda: backups.list_all(db, backup_dir)[::-1]  # oldest first
+    return run
+
+
+def query(path, sql):
+    with closing(sqlite3.connect(path)) as con:
+        return con.execute(sql).fetchall()
+
+
+def test_command_changes_db_in_place_after_backing_it_up(db, mixxx_db):
+    assert mixxx_db("forget") == 0
+
+    assert query(db, "SELECT id FROM track_locations") == [(1,)]
+    [backup] = mixxx_db.backups()
+    assert "forget" in backup.name
+    assert query(backup, "SELECT id FROM track_locations") == [(1,), (2,)]
+
+
+def test_every_command_keeps_a_new_backup(mixxx_db):
+    for _ in range(3):
+        assert mixxx_db("forget") == 0
+    assert len(mixxx_db.backups()) == 3
+
+
+def test_restore_brings_back_newest_backup_and_can_be_undone(db, mixxx_db):
+    mixxx_db("forget")
+    assert mixxx_db("restore") == 0
+    assert query(db, "SELECT id FROM track_locations") == [(1,), (2,)]
+
+    # the restore saved the state it replaced, so restoring again undoes it
+    assert mixxx_db("restore") == 0
+    assert query(db, "SELECT id FROM track_locations") == [(1,)]
+    assert len(mixxx_db.backups()) == 3
+
+
+def test_restore_by_number(db, mixxx_db):
+    mixxx_db("forget")  # saves the original db, later backup number 2
+    mixxx_db("dedup")   # saves the db after forget, backup number 1
+    assert mixxx_db("restore", "2") == 0
+    assert query(db, "SELECT id FROM track_locations") == [(1,), (2,)]
+    assert query(db, "SELECT id FROM library") == [(10,), (11,)]
+
+
+def test_restore_unknown_backup_fails_without_changes(db, mixxx_db):
+    assert mixxx_db("restore", "1") == 1
+    assert not mixxx_db.backup_dir.exists()
+
+
+def test_failed_command_leaves_db_unchanged(db, mixxx_db, monkeypatch):
+    def merge_then_fail(con, location):
+        con.execute("DELETE FROM library")
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(dedup, "merge", merge_then_fail)
+    with pytest.raises(RuntimeError):
+        mixxx_db("dedup")
+    assert query(db, "SELECT COUNT(*) FROM library") == [(2,)]
+    [backup] = mixxx_db.backups()
+    assert backup.name.endswith(".dedup.failed.sqlite")
+
+
+def test_backups_sort_newest_first_within_one_second(db, tmp_path):
+    made = [backups.create(db, tmp_path / "b", label) for label in "zyx"]
+    assert backups.list_all(db, tmp_path / "b") == made[::-1]
+
+
+def test_refuses_to_write_while_mixxx_runs(db, mixxx_db, monkeypatch):
+    monkeypatch.setattr(database, "mixxx_running", lambda: True)
+    assert mixxx_db("forget") == 1
+    assert mixxx_db("restore") == 1
+    assert query(db, "SELECT COUNT(*) FROM track_locations") == [(2,)]
+    assert not mixxx_db.backup_dir.exists()
+
+
+def test_dedup_keeps_the_entry_in_playlists_and_merges_the_rest(db, mixxx_db):
+    assert mixxx_db("dedup") == 0
+    assert query(db, "SELECT id, cuepoint, bpm, timesplayed, rating FROM library") == [
+        (11, 5, 120.0, 4, 4)
+    ]
+    assert query(db, "SELECT track_id FROM PlaylistTracks") == [(11,)]
+
+
+def test_backups_default_to_xdg_state(db, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    assert cli.main(["--db", str(db), "backup"]) == 0
+    assert cli.main(["--db", str(db), "backups"]) == 0
+    out = capsys.readouterr().out
+    assert str(tmp_path / "state" / "mixxx-db-tools" / "backups") in out
+    assert "manual" in out
+
+
+def test_export_then_reimport_round_trip(db, mixxx_db, tmp_path):
+    track = tmp_path / "kept.flac"
+    track.write_bytes(b"audio")
+    with closing(sqlite3.connect(db)) as con:
+        con.execute("UPDATE track_locations SET location=? WHERE id=1", (str(track),))
+        con.commit()
+
+    out = tmp_path / "export"
+    assert mixxx_db("export", "--to", str(out)) == 0
+    [exported] = (out / "tracks").iterdir()
+    assert exported.name == "A__Kept__119.7__11.flac"
+    assert exported.read_bytes() == b"audio"
+    assert "File1=../tracks/A__Kept__119.7__11.flac" in (out / "playlists" / "set.pls").read_text()
+    # export only reads the database
+    assert not mixxx_db.backup_dir.exists()
+
+    playlist = tmp_path / "from-rekordbox.m3u8"
+    playlist.write_text(f"#EXTM3U\n#EXTINF:300,A - Kept\n{exported}\n")
+    assert mixxx_db("reimport", str(playlist)) == 0
+    assert query(db, '''
+      SELECT name, track_id, PlaylistTracks.position FROM Playlists
+      JOIN PlaylistTracks ON playlist_id = Playlists.id
+      WHERE name = 'from-rekordbox'
+    ''') == [("from-rekordbox", 11, 1)]
+
+
+def test_backups_of_other_databases_are_kept_apart(db, mixxx_db, tmp_path):
+    for other in [tmp_path / "mixxxdb.fixed.sqlite", tmp_path / "copy" / "mixxxdb.sqlite"]:
+        other.parent.mkdir(exist_ok=True)
+        make_db(other)
+        assert cli.main(["--db", str(other), "--backup-dir", str(mixxx_db.backup_dir), "forget"]) == 0
+    assert mixxx_db.backups() == []
+    assert mixxx_db("restore") == 1
+
+
+def test_relative_paths(db, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert cli.main(["--db", "mixxxdb.sqlite", "--backup-dir", "b", "forget"]) == 0
+    [backup] = backups.list_all(db, tmp_path / "b")
+    assert cli.main(["--db", "mixxxdb.sqlite", "--backup-dir", "b",
+                     "restore", str(backup.relative_to(tmp_path))]) == 0
+    assert query(db, "SELECT COUNT(*) FROM track_locations") == [(2,)]
+
+
+@pytest.mark.parametrize("name", ["mixxx", ".mixxx-wrapped"])
+def test_detects_running_mixxx(tmp_path, name):
+    sleep = shutil.which("sleep")
+    if sleep is None:
+        pytest.skip("no sleep binary")
+    fake = tmp_path / name
+    fake.symlink_to(sleep)
+    proc = subprocess.Popen([fake, "30"])
+    try:
+        deadline = time.monotonic() + 5
+        while not real_mixxx_running() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert real_mixxx_running()
+    finally:
+        proc.kill()
+        proc.wait()

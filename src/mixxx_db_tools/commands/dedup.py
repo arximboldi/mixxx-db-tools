@@ -5,6 +5,9 @@ that is later added directly: Mixxx sometimes takes the files found through
 the second path as new, creating two entries for the same location.  It can
 also happen after `repath`.  The entry referenced by most playlists (then most
 played) is kept, and the others are merged into it.
+
+Cues of the merged entries are moved to the kept one, except a hotcue number
+or a main, intro, outro or audible-range cue that it already has.
 """
 
 import logging
@@ -54,16 +57,17 @@ def merge(db, location):
     get_rank        = lambda x: (get_in_playlist(x) * 10 +
                                  get_timesplayed(x))
 
-    # point everything at the best entry and remove the others
-    best_id = get_id(max(res, key=get_rank))
+    # point everything at the best entry and remove the others, going from
+    # best to worst so better entries fill missing cues first
+    ranked = sorted(res, key=get_rank, reverse=True)
+    best_id = get_id(ranked[0])
     logger.info("replacing other ids with: %s", best_id)
-    for item in res:
+    taken = {cue_slot(type, hotcue) for type, hotcue in db.execute('''
+      SELECT type, hotcue FROM cues WHERE track_id=?
+    ''', (best_id,))}
+    for item in ranked[1:]:
         id = get_id(item)
-        if id == best_id:
-            continue
-        db.execute('''
-          UPDATE cues SET track_id=? WHERE track_id=?
-        ''', (best_id, id))
+        move_cues(db, id, best_id, taken)
         db.execute('''
           UPDATE PlaylistTracks SET track_id=? WHERE track_id=?
         ''', (best_id, id))
@@ -86,3 +90,33 @@ def merge(db, location):
         get_rating(max(res, key=get_rating)),
         best_id
     ))
+
+
+# Mixxx cue types that a track has at most one of (src/track/cueinfo.h):
+# main cue, intro, outro and the audible range.
+SINGLE_CUE_TYPES = {2, 6, 7, 8}
+
+
+def cue_slot(type, hotcue):
+    """What a cue occupies on its track: each hotcue number and each single
+    cue type at most once.  None for cues a track can have any number of."""
+    if hotcue is not None and hotcue >= 0:
+        return ("hotcue", hotcue)
+    if type in SINGLE_CUE_TYPES:
+        return ("type", type)
+    return None
+
+
+def move_cues(db, src_id, dst_id, taken):
+    """Move the cues of `src_id` to `dst_id`, dropping those whose slot is in
+    `taken` (the cues `dst_id` already has)."""
+    cues = db.execute('''
+      SELECT id, type, hotcue FROM cues WHERE track_id=?
+    ''', (src_id,)).fetchall()
+    for cue_id, type, hotcue in cues:
+        slot = cue_slot(type, hotcue)
+        if slot is not None and slot in taken:
+            db.execute('DELETE FROM cues WHERE id=?', (cue_id,))
+        else:
+            taken.add(slot)
+            db.execute('UPDATE cues SET track_id=? WHERE id=?', (dst_id, cue_id))

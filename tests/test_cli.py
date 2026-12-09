@@ -20,7 +20,9 @@ CREATE TABLE Playlists (id INTEGER PRIMARY KEY, name TEXT, position INTEGER, hid
 CREATE TABLE PlaylistTracks (id INTEGER PRIMARY KEY, playlist_id INTEGER, track_id INTEGER,
                              position INTEGER, pl_datetime_added TEXT);
 CREATE TABLE crate_tracks (crate_id INTEGER, track_id INTEGER);
-CREATE TABLE cues (id INTEGER PRIMARY KEY, track_id INTEGER);
+CREATE TABLE cues (id INTEGER PRIMARY KEY, track_id INTEGER, type INTEGER DEFAULT 0,
+                   position INTEGER DEFAULT -1, length INTEGER DEFAULT 0,
+                   hotcue INTEGER DEFAULT -1, label TEXT DEFAULT '');
 CREATE TABLE track_analysis (id INTEGER PRIMARY KEY, track_id INTEGER);
 
 INSERT INTO track_locations VALUES (1, '/music/kept.flac', 0), (2, '/music/gone.flac', 1);
@@ -138,6 +140,25 @@ def test_dedup_keeps_the_entry_in_playlists_and_merges_the_rest(db, mixxx_db):
         (11, 5, 120.0, 4, 4)
     ]
     assert query(db, "SELECT track_id FROM PlaylistTracks") == [(11,)]
+
+
+def test_dedup_keeps_one_cue_per_slot(db, mixxx_db):
+    # Entry 11 is kept (it is in a playlist); 10 is merged into it.
+    with closing(sqlite3.connect(db)) as con:
+        con.executescript('''
+          INSERT INTO cues (track_id, type, position, hotcue) VALUES
+            (11, 2, 100, -1),   -- main cue
+            (11, 1, 200, 0),    -- hotcue 1
+            (10, 2, 999, -1),   -- main cue: kept entry has one, dropped
+            (10, 1, 300, 0),    -- hotcue 1: taken, dropped
+            (10, 1, 400, 1),    -- hotcue 2: free, moved
+            (10, 4, 500, -1);   -- loop without hotcue: moved
+        ''')
+        con.commit()
+    assert mixxx_db("dedup") == 0
+    assert query(db, "SELECT track_id, type, position, hotcue FROM cues ORDER BY position") == [
+        (11, 2, 100, -1), (11, 1, 200, 0), (11, 1, 400, 1), (11, 4, 500, -1),
+    ]
 
 
 def test_backups_default_to_xdg_state(db, tmp_path, monkeypatch, capsys):

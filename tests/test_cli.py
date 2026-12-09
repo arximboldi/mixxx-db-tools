@@ -12,7 +12,8 @@ from mixxx_db_tools.commands import dedup, repath
 SCHEMA = '''
 CREATE TABLE track_locations (id INTEGER PRIMARY KEY, location TEXT, fs_deleted INTEGER DEFAULT 0);
 CREATE TABLE library (id INTEGER PRIMARY KEY, location INTEGER, artist TEXT, title TEXT,
-                      bpm REAL, cuepoint REAL, timesplayed INTEGER, rating INTEGER,
+                      bpm REAL DEFAULT 0, cuepoint REAL DEFAULT 0,
+                      timesplayed INTEGER DEFAULT 0, rating INTEGER DEFAULT 0,
                       duration REAL DEFAULT 0, key TEXT);
 CREATE TABLE directories (directory TEXT UNIQUE);
 CREATE TABLE Playlists (id INTEGER PRIMARY KEY, name TEXT, position INTEGER, hidden INTEGER DEFAULT 0,
@@ -356,3 +357,22 @@ def test_relocate_matches_similar_tags(db, mixxx_db, library, tmp_path, old, new
     library(62, "new/other.flac", artist="DJ Illaminara", title=old[1], duration=215.3)
     assert mixxx_db("relocate") == 0
     assert location_of(db, 60) == str(tmp_path / "new/renamed.flac")
+
+
+def test_audit_follows_retagged_tracks_through_relocate_and_dedup(db, mixxx_db, library, capsys):
+    library(70, "old/1. Aasco x DJ Illaminara - The Hunt.wav", artist="1. Aasco x DJ Illaminara",
+            title="The Hunt", duration=215.29, exists=False)
+    library(71, "new/01 Aasco, DJ ILLAMINARA - The Hunt.flac", artist="Aasco, DJ ILLAMINARA",
+            title="The Hunt", duration=215.3)
+    with closing(sqlite3.connect(db)) as con:
+        con.execute("INSERT INTO cues (track_id, type, position, hotcue) VALUES (70, 1, 300, 0)")
+        con.execute("UPDATE library SET timesplayed = 2 WHERE id = 70")
+        # the new entry is in playlists, so dedup keeps it and drops the old one
+        con.execute("INSERT INTO PlaylistTracks (playlist_id, track_id, position) VALUES (1, 71, 2)")
+        con.commit()
+    assert mixxx_db("backup") == 0
+    assert mixxx_db("relocate") == 0
+    assert mixxx_db("dedup") == 0
+    assert query(db, "SELECT id FROM library WHERE id IN (70, 71)") == [(71,)]
+    assert mixxx_db("audit", "3") == 0
+    assert "nothing lost" in capsys.readouterr().out

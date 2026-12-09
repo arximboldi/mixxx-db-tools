@@ -7,8 +7,8 @@ an error if it finds any.  The database is only read.
 
 Entries are followed across merges and relocations: an entry of the backup
 is the entry with the same id now or, if that is gone, the one at the same
-file, then with the same file name and duration, then with the same artist,
-title and duration (within a second).
+file, then the same track by the rules `relocate` uses
+(`mixxx_db_tools.tracks`).
 """
 
 import collections
@@ -16,7 +16,7 @@ import os
 import sqlite3
 from contextlib import closing
 
-from mixxx_db_tools import backups
+from mixxx_db_tools import backups, tracks
 from mixxx_db_tools.commands.dedup import cue_slot
 from mixxx_db_tools.errors import ToolError
 
@@ -65,22 +65,10 @@ class Snapshot:
             self.cues[r["track_id"]].append(r)
 
         self.by_path = collections.defaultdict(list)
-        self.by_filename = collections.defaultdict(list)
-        self.by_tags = collections.defaultdict(list)
         for t in self.tracks.values():
             if t["path"]:
                 self.by_path[t["path"]].append(t)
-                self.by_filename[os.path.basename(t["path"])].append(t)
-            if t["artist"] and t["title"]:
-                self.by_tags[tags(t)].append(t)
-
-
-def tags(t):
-    return t["artist"].casefold(), t["title"].casefold()
-
-
-def close_duration(a, b):
-    return not a["duration"] or not b["duration"] or abs(a["duration"] - b["duration"]) < 1
+        self.index = tracks.Index(self.tracks.values())
 
 
 def describe(t):
@@ -113,13 +101,7 @@ def same_track(old, new):
         return False
     if new["id"] == old["id"] or (new["path"] and new["path"] == old["path"]):
         return True
-    if not close_duration(old, new):
-        return False
-    if new["path"] and old["path"] and \
-            os.path.basename(new["path"]) == os.path.basename(old["path"]):
-        return True
-    return bool(old["artist"] and old["title"] and new["artist"] and new["title"]
-                and tags(old) == tags(new))
+    return tracks.same_track(old, new)
 
 
 def compare(before, after, report):
@@ -203,19 +185,15 @@ def compare(before, after, report):
 
 
 def find_successor(old, after):
+    """The entry that `old` of the backup became: the same id, else one at the
+    same file (preferring the most played, as dedup keeps), else the same
+    track by the rules `relocate` uses."""
     if old is None:
         return None
     same = after.tracks.get(old["id"])
     if same is not None:
         return same
-    for candidates in (
-        after.by_path.get(old["path"], []),
-        [t for t in after.by_filename.get(os.path.basename(old["path"] or ""), [])
-         if close_duration(t, old)],
-        [t for t in after.by_tags.get(tags(old), []) if close_duration(t, old)]
-        if old["artist"] and old["title"] else [],
-    ):
-        if candidates:
-            # prefer the entry that was kept on a merge: the most played one
-            return max(candidates, key=lambda t: t["timesplayed"] or 0)
-    return None
+    at_path = after.by_path.get(old["path"], [])
+    if at_path:
+        return max(at_path, key=lambda t: t["timesplayed"] or 0)
+    return after.index.find(old)

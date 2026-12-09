@@ -7,7 +7,7 @@ from contextlib import closing
 import pytest
 
 from mixxx_db_tools import backups, cli, database
-from mixxx_db_tools.commands import dedup
+from mixxx_db_tools.commands import dedup, repath
 
 SCHEMA = '''
 CREATE TABLE track_locations (id INTEGER PRIMARY KEY, location TEXT, fs_deleted INTEGER DEFAULT 0);
@@ -207,3 +207,25 @@ def test_detects_running_mixxx(tmp_path, name):
     finally:
         proc.kill()
         proc.wait()
+
+
+def test_repath_reports_each_unmovable_file_once(db, mixxx_db, monkeypatch, caplog):
+    monkeypatch.setattr(repath, "TRANSFORMS", [("/old", "/new/2024"), ("/old", "/new/2025")])
+    with closing(sqlite3.connect(db)) as con:
+        con.executescript('''
+          INSERT INTO track_locations VALUES (3, '/old/moved.flac', 0),
+                                             (4, '/new/2025/moved.flac', 0),
+                                             (5, '/old/lost.flac', 0);
+          INSERT INTO library VALUES (12, 3, 'B', 'Moved', 0, 0, 0, 0),
+                                     (13, 5, 'C', 'Lost', 0, 0, 0, 0);
+        ''')
+        con.commit()
+
+    with caplog.at_level("INFO"):
+        assert mixxx_db("repath") == 0
+
+    assert query(db, "SELECT location FROM library WHERE id = 12") == [(4,)]
+    assert [r.getMessage() for r in caplog.records if "no replacement" in r.getMessage()] == [
+        "no replacement for: /old/lost.flac",
+        "1 missing files have no replacement",
+    ]

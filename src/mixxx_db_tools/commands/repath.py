@@ -5,6 +5,10 @@ location are the same file.  For every location under an old prefix whose
 counterpart under the new prefix is also in the library, the library entry is
 moved to the new location and the old location is dropped.  Run `dedup`
 afterwards to merge the resulting duplicates.
+
+The new locations must already be in the library: rescan it in Mixxx after
+moving files and before running this.  Missing files that no rule could move
+are listed once at the end.
 """
 
 import logging
@@ -84,12 +88,30 @@ def configure(parser):
 
 def run(ctx, args):
     with ctx.modify() as db:
+        missing = set()
         for old_prefix, new_prefix in TRANSFORMS:
             logger.info("moving %s to %s", old_prefix, new_prefix)
-            repath(db, old_prefix, new_prefix)
+            missing |= repath(db, old_prefix, new_prefix)
+
+        # Several rules can share an old prefix, so a file one rule misses
+        # may be moved by a later one; moved locations are gone from
+        # track_locations.
+        unresolved = sorted(
+            location for location in missing
+            if db.execute('''
+              SELECT 1 FROM track_locations WHERE location = ?
+            ''', (location,)).fetchone()
+        )
+        for location in unresolved:
+            logger.info("no replacement for: %s", location)
+        if unresolved:
+            logger.warning("%d missing files have no replacement", len(unresolved))
 
 
 def repath(db, old_prefix, new_prefix):
+    """Move entries from `old_prefix` to `new_prefix` and return the old
+    locations that are missing on disk and have no counterpart."""
+    missing = set()
     # Fetch everything first: the loop deletes from the table being scanned.
     matches = db.execute('''
       SELECT id, location FROM track_locations WHERE location LIKE ?
@@ -113,4 +135,5 @@ def repath(db, old_prefix, new_prefix):
               DELETE FROM track_locations WHERE id=?
             ''', (id,))
         elif not pathlib.Path(location).exists():
-            logger.info("no replacement for: %s", location)
+            missing.add(location)
+    return missing

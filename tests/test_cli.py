@@ -330,3 +330,16 @@ def test_audit_reports_losses(db, mixxx_db, capsys):
     out = capsys.readouterr().out
     for kind in ["playlist entry removed", "cue lost", "plays lost", "rating lost"]:
         assert f"  {kind}: " in out.split("== summary")[1], kind
+
+
+def test_relocate_matches_retagged_titles(db, mixxx_db, library, tmp_path):
+    library(50, "old/1. Crawler (Original Mix).mp3", artist="Brtinzz",
+            title="Crawler (Original Mix)", duration=322.5, exists=False)
+    library(51, "new/01 Brtinzz - Crawler (Original Mix).flac", artist="BRTINZZ",
+            title="Brtinzz - Crawler (Original mix)", duration=322.4)
+    library(52, "new/06 Brtinzz - Crawler (Luis Miranda Remix).flac", artist="Brtinzz",
+            title="Brtinzz - Crawler (Luis Miranda Remix)", duration=322.5)
+    library(53, "other/Crawler (Original Mix) edit.flac", artist="Brtinzz",
+            title="Crawler (Original Mix)", duration=200.0)
+    assert mixxx_db("relocate") == 0
+    assert location_of(db, 50) == str(tmp_path / "new/01 Brtinzz - Crawler (Original Mix).flac")

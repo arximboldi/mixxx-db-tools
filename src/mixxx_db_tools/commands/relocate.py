@@ -8,8 +8,13 @@ looks among the files that do exist for:
 1. one with the same file name and a duration within a second (or unknown),
    preferring the path that ends most like the old one.  This is the rule
    Mixxx uses, without the same-scan limit.
-2. otherwise, an entry with the same artist and title, preferring the one that
-   shares the most attributes.  This can be another version of the track.
+2. otherwise, an entry with the same artist and title and a duration within
+   a second, preferring the one that shares the most attributes.
+3. otherwise, an entry with the same artist, a duration within a second, and
+   the same title once case, punctuation and a leading "artist - " are
+   ignored, as in re-tagged downloads ("Crawler" vs "Brtinzz - Crawler").
+4. otherwise, an entry with the same artist and title whatever its duration.
+   This can be another version of the track.
 
 The entry is then pointed at that file, so two entries share it: run `dedup`
 afterwards to merge them.  Entries under a library folder that is not
@@ -18,6 +23,7 @@ available (e.g. an unplugged drive) are left alone.
 
 import logging
 import os
+import re
 import sqlite3
 from collections import defaultdict
 
@@ -44,11 +50,13 @@ def run(ctx, args):
         exists = {p: os.path.exists(p) for p in {e["path"] for e in entries}}
         by_filename = defaultdict(list)
         by_tags = defaultdict(list)
+        by_artist = defaultdict(list)
         for e in entries:
             if exists[e["path"]]:
                 by_filename[os.path.basename(e["path"])].append(e)
                 if tags(e):
                     by_tags[tags(e)].append(e)
+                    by_artist[simplify(e["artist"])].append(e)
 
         missing = [e for e in entries if not exists[e["path"]]]
         skipped = relocated = 0
@@ -56,8 +64,11 @@ def run(ctx, args):
             if any(e["path"].startswith(d) for d in unavailable):
                 skipped += 1
                 continue
+            same = by_tags[tags(e)] if tags(e) else []
             match = (same_file(e, by_filename[os.path.basename(e["path"])])
-                     or same_tags(e, by_tags[tags(e)] if tags(e) else [], columns))
+                     or same_tags(e, [c for c in same if close(c, e)], columns)
+                     or similar_tags(e, by_artist[simplify(e["artist"])] if tags(e) else [])
+                     or same_tags(e, same, columns))
             if match is None:
                 logger.warning("no alternative found for: %s", e["path"])
                 continue
@@ -82,14 +93,16 @@ def tags(entry):
     return None
 
 
-def same_file(entry, candidates):
-    def close(a, b):
-        return not a or not b or abs(a - b) < 1
+def close(a, b):
+    """Whether two entries' durations are within a second, or one is unknown."""
+    return not a["duration"] or not b["duration"] or abs(a["duration"] - b["duration"]) < 1
 
+
+def same_file(entry, candidates):
     def suffix_match(path):
         return len(os.path.commonprefix([path[::-1], entry["path"][::-1]]))
 
-    candidates = [c for c in candidates if close(c["duration"], entry["duration"])]
+    candidates = [c for c in candidates if close(c, entry)]
     return max(candidates, key=lambda c: suffix_match(c["path"]), default=None)
 
 
@@ -98,3 +111,25 @@ def same_tags(entry, candidates, columns):
         return sum(entry[k] == c[k] for k in columns)
 
     return max(candidates, key=shared, default=None)
+
+
+def simplify(text):
+    """Lowercase words only, without punctuation."""
+    return " ".join(re.findall(r"[^\W_]+", text.casefold()))
+
+
+def bare_title(entry):
+    artist, title = simplify(entry["artist"]), simplify(entry["title"])
+    return title.removeprefix(artist + " ")
+
+
+def similar_tags(entry, candidates):
+    if not entry["duration"]:
+        return None
+    title = bare_title(entry)
+    candidates = [
+        c for c in candidates
+        if c["duration"] and abs(c["duration"] - entry["duration"]) < 1
+        and bare_title(c) == title
+    ]
+    return min(candidates, key=lambda c: abs(c["duration"] - entry["duration"]), default=None)

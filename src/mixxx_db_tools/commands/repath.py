@@ -67,6 +67,14 @@ TRANSFORMS = [
         '/home/raskolnikov/sync/music/unsorted',
         '/home/raskolnikov/sync/aleph/musica/unsorted/2024',
     ),
+    (
+        '/home/raskolnikov/sync/music/unsorted',
+        '/home/raskolnikov/sync/aleph/musica/unsorted/2025',
+    ),
+    (
+        '/home/raskolnikov/sync/music/unsorted',
+        '/home/raskolnikov/sync/aleph/musica/unsorted/2026',
+    ),
 ]
 
 

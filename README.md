@@ -4,6 +4,34 @@ Mixxx DB tools
 Personal tools for manipulating the [Mixxx](http://www.mixxx.org/)
 library data-base.
 
+## Usage
+
+All tools are subcommands of `mixxx-db`.  Run it from this repo's dev
+shell (`nix develop`, or direnv), where it runs the code in the working
+tree, or install it with `nix profile install .` / run it with
+`nix run . -- <command>`.
+
+```sh
+mixxx-db --help            # list commands
+mixxx-db dedup             # fix ~/.mixxx/mixxxdb.sqlite in place
+mixxx-db backups           # list backups, newest first
+mixxx-db restore           # bring back the newest backup
+mixxx-db restore 3         # ... or the third newest
+```
+
+Commands work directly on `~/.mixxx/mixxxdb.sqlite`; pass `--db PATH`
+to use another database.  Close Mixxx first: commands that change the
+database refuse to run while it is open.
+
+Every command that changes the database first saves a copy of it to
+`~/.local/state/mixxx-db-tools/backups/<database path>` (change with
+`--backup-dir`), named after the time (UTC) and the command, e.g.
+`2026-12-09T14-03-22Z.dedup.sqlite`.  Backups are never deleted.  A
+command that fails leaves the database untouched, and its backup is
+renamed to `….dedup.failed.sqlite`.  `restore` also
+backs up the database it replaces, so a restore can be undone with
+another `restore`.
+
 ---
 
 > MIT License

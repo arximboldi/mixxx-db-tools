@@ -12,7 +12,9 @@ from mixxx_db_tools.commands import dedup, repath
 SCHEMA = '''
 CREATE TABLE track_locations (id INTEGER PRIMARY KEY, location TEXT, fs_deleted INTEGER DEFAULT 0);
 CREATE TABLE library (id INTEGER PRIMARY KEY, location INTEGER, artist TEXT, title TEXT,
-                      bpm REAL, cuepoint REAL, timesplayed INTEGER, rating INTEGER);
+                      bpm REAL, cuepoint REAL, timesplayed INTEGER, rating INTEGER,
+                      duration REAL DEFAULT 0);
+CREATE TABLE directories (directory TEXT UNIQUE);
 CREATE TABLE Playlists (id INTEGER PRIMARY KEY, name TEXT, position INTEGER, hidden INTEGER DEFAULT 0,
                         date_created TEXT, date_modified TEXT);
 CREATE TABLE PlaylistTracks (id INTEGER PRIMARY KEY, playlist_id INTEGER, track_id INTEGER,
@@ -22,7 +24,7 @@ CREATE TABLE cues (id INTEGER PRIMARY KEY, track_id INTEGER);
 CREATE TABLE track_analysis (id INTEGER PRIMARY KEY, track_id INTEGER);
 
 INSERT INTO track_locations VALUES (1, '/music/kept.flac', 0), (2, '/music/gone.flac', 1);
-INSERT INTO library VALUES (10, 1, 'A', 'Kept', 120.0, 0, 3, 0),
+INSERT INTO library (id, location, artist, title, bpm, cuepoint, timesplayed, rating) VALUES (10, 1, 'A', 'Kept', 120.0, 0, 3, 0),
                            (11, 1, 'A', 'Kept', 119.7, 5, 1, 4);
 INSERT INTO Playlists VALUES (1, 'set', 0, 0, NULL, NULL);
 INSERT INTO PlaylistTracks VALUES (1, 1, 11, 1, NULL);
@@ -216,7 +218,7 @@ def test_repath_reports_each_unmovable_file_once(db, mixxx_db, monkeypatch, capl
           INSERT INTO track_locations VALUES (3, '/old/moved.flac', 0),
                                              (4, '/new/2025/moved.flac', 0),
                                              (5, '/old/lost.flac', 0);
-          INSERT INTO library VALUES (12, 3, 'B', 'Moved', 0, 0, 0, 0),
+          INSERT INTO library (id, location, artist, title, bpm, cuepoint, timesplayed, rating) VALUES (12, 3, 'B', 'Moved', 0, 0, 0, 0),
                                      (13, 5, 'C', 'Lost', 0, 0, 0, 0);
         ''')
         con.commit()
@@ -229,3 +231,53 @@ def test_repath_reports_each_unmovable_file_once(db, mixxx_db, monkeypatch, capl
         "no replacement for: /old/lost.flac",
         "1 missing files have no replacement",
     ]
+
+
+@pytest.fixture
+def library(db, tmp_path):
+    """Add an entry for a file under `tmp_path`, created unless `exists` is false."""
+    def add(id, path, artist="X", title=None, duration=300.0, exists=True):
+        path = tmp_path / path
+        if exists:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"audio")
+        with closing(sqlite3.connect(db)) as con:
+            con.execute("INSERT INTO track_locations VALUES (?, ?, 0)", (id, str(path)))
+            con.execute("""INSERT INTO library (id, location, artist, title, duration)
+                           VALUES (?, ?, ?, ?, ?)""", (id, id, artist, title or f"T{id}", duration))
+            con.commit()
+    return add
+
+
+def location_of(db, id):
+    [(path,)] = query(db, f"""SELECT track_locations.location FROM library
+                              JOIN track_locations ON track_locations.id = library.location
+                              WHERE library.id = {id}""")
+    return path
+
+
+def test_relocate_finds_moved_file_by_name_and_duration(db, mixxx_db, library, tmp_path):
+    library(20, "old/a/song.flac", exists=False)
+    library(21, "new/b/song.flac", title="other tags")
+    library(22, "new/a/song.flac", title="other tags")        # path ends most alike
+    library(23, "new/c/a/song.flac", duration=250.0)          # different duration
+    assert mixxx_db("relocate") == 0
+    assert location_of(db, 20) == str(tmp_path / "new/a/song.flac")
+
+
+def test_relocate_falls_back_to_artist_and_title(db, mixxx_db, library, tmp_path):
+    library(30, "old/Song.flac", artist="DJ", title="Song", exists=False)
+    library(31, "elsewhere/song-missing.flac", artist="dj", title="SONG", exists=False)
+    library(32, "renamed/01 song.mp3", artist="dj", title="song")
+    assert mixxx_db("relocate") == 0
+    assert location_of(db, 30) == str(tmp_path / "renamed/01 song.mp3")
+
+
+def test_relocate_leaves_unavailable_folders_alone(db, mixxx_db, library, tmp_path):
+    with closing(sqlite3.connect(db)) as con:
+        con.execute("INSERT INTO directories VALUES (?)", (str(tmp_path / "drive"),))
+        con.commit()
+    library(40, "drive/song.flac", exists=False)
+    library(41, "local/song.flac")
+    assert mixxx_db("relocate") == 0
+    assert location_of(db, 40) == str(tmp_path / "drive/song.flac")

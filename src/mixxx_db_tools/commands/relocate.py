@@ -10,9 +10,12 @@ looks among the files that do exist for:
    Mixxx uses, without the same-scan limit.
 2. otherwise, an entry with the same artist and title and a duration within
    a second, preferring the one that shares the most attributes.
-3. otherwise, an entry with the same artist, a duration within a second, and
-   the same title once case, punctuation and a leading "artist - " are
-   ignored, as in re-tagged downloads ("Crawler" vs "Brtinzz - Crawler").
+3. otherwise, an entry with a duration within a second and similar tags, as
+   in re-tagged downloads: the same artist names in any order, ignoring a
+   leading track number and joiners ("1. Aasco x DJ Illaminara" vs "Aasco,
+   DJ ILLAMINARA"), and the same title ignoring a leading "artist - " and a
+   "feat. ..." part ("Crawler" vs "Brtinzz - Crawler", "Lavender" vs
+   "Lavender (feat. Tony Castrati)").  Case and punctuation never matter.
 4. otherwise, an entry with the same artist and title whatever its duration.
    This can be another version of the track.
 
@@ -56,7 +59,7 @@ def run(ctx, args):
                 by_filename[os.path.basename(e["path"])].append(e)
                 if tags(e):
                     by_tags[tags(e)].append(e)
-                    by_artist[simplify(e["artist"])].append(e)
+                    by_artist[artist_names(e)].append(e)
 
         missing = [e for e in entries if not exists[e["path"]]]
         skipped = relocated = 0
@@ -67,7 +70,7 @@ def run(ctx, args):
             same = by_tags[tags(e)] if tags(e) else []
             match = (same_file(e, by_filename[os.path.basename(e["path"])])
                      or same_tags(e, [c for c in same if close(c, e)], columns)
-                     or similar_tags(e, by_artist[simplify(e["artist"])] if tags(e) else [])
+                     or similar_tags(e, by_artist[artist_names(e)] if tags(e) else [])
                      or same_tags(e, same, columns))
             if match is None:
                 logger.warning("no alternative found for: %s", e["path"])
@@ -118,8 +121,26 @@ def simplify(text):
     return " ".join(re.findall(r"[^\W_]+", text.casefold()))
 
 
+# Words that join artist names: "A x B", "A & B", "A feat. B", "A vs B"...
+JOINERS = {"x", "feat", "ft", "featuring", "vs", "and", "with"}
+
+
+def artist_names(entry):
+    """The words of the artist names, in any order, without joiners or a
+    leading track number (Mixxx parses "1. Artist - Title" file names)."""
+    words = simplify(entry["artist"]).split()
+    if words and words[0].isdigit():
+        words = words[1:]
+    return frozenset(w for w in words if w not in JOINERS)
+
+
+FEATURING = re.compile(r"[(\[]\s*(feat|ft|featuring)\b[^)\]]*[)\]]|\s(feat|ft|featuring)\b.*$",
+                       re.IGNORECASE)
+
+
 def bare_title(entry):
-    artist, title = simplify(entry["artist"]), simplify(entry["title"])
+    artist = simplify(entry["artist"])
+    title = simplify(FEATURING.sub("", entry["title"]))
     return title.removeprefix(artist + " ")
 
 

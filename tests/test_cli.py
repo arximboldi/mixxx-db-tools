@@ -343,3 +343,16 @@ def test_relocate_matches_retagged_titles(db, mixxx_db, library, tmp_path):
             title="Crawler (Original Mix)", duration=200.0)
     assert mixxx_db("relocate") == 0
     assert location_of(db, 50) == str(tmp_path / "new/01 Brtinzz - Crawler (Original Mix).flac")
+
+
+@pytest.mark.parametrize("old, new", [
+    (("1. Aasco x DJ Illaminara", "The Hunt"), ("Aasco, DJ ILLAMINARA", "The Hunt")),
+    (("Massa Nera", "Lavender"), ("MASSA NERA", "Lavender (feat. Tony Castrati)")),
+    (("Massa Nera", "Lavender ft. Tony"), ("Massa Nera", "Lavender")),
+])
+def test_relocate_matches_similar_tags(db, mixxx_db, library, tmp_path, old, new):
+    library(60, "old/track.wav", artist=old[0], title=old[1], duration=215.29, exists=False)
+    library(61, "new/renamed.flac", artist=new[0], title=new[1], duration=215.3)
+    library(62, "new/other.flac", artist="DJ Illaminara", title=old[1], duration=215.3)
+    assert mixxx_db("relocate") == 0
+    assert location_of(db, 60) == str(tmp_path / "new/renamed.flac")

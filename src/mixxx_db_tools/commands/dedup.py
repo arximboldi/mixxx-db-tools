@@ -36,6 +36,18 @@ def run(ctx, args):
             merge(db, location)
 
 
+def merge_at(db, locations):
+    """Merge the entries at each of `locations` (track_locations ids) that has
+    more than one, and return how many entries were merged away."""
+    merged = 0
+    for location in set(locations):
+        n, = db.execute('SELECT COUNT(*) FROM library WHERE location=?', (location,)).fetchone()
+        if n > 1:
+            merge(db, location)
+            merged += n - 1
+    return merged
+
+
 def merge(db, location):
     res = db.execute('''
       SELECT id, cuepoint, bpm, timesplayed, rating

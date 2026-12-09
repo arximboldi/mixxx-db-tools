@@ -259,17 +259,25 @@ def test_repath_reports_each_unmovable_file_once(db, mixxx_db, monkeypatch, capl
 @pytest.fixture
 def library(db, tmp_path):
     """Add an entry for a file under `tmp_path`, created unless `exists` is false."""
-    def add(id, path, artist="X", title=None, duration=300.0, exists=True):
+    def add(id, path, artist="X", title=None, duration=300.0, exists=True, plays=0):
         path = tmp_path / path
         if exists:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"audio")
         with closing(sqlite3.connect(db)) as con:
             con.execute("INSERT INTO track_locations VALUES (?, ?, 0)", (id, str(path)))
-            con.execute("""INSERT INTO library (id, location, artist, title, duration)
-                           VALUES (?, ?, ?, ?, ?)""", (id, id, artist, title or f"T{id}", duration))
+            con.execute("""INSERT INTO library (id, location, artist, title, duration, timesplayed)
+                           VALUES (?, ?, ?, ?, ?, ?)""",
+                        (id, id, artist, title or f"T{id}", duration, plays))
             con.commit()
     return add
+
+
+def entries_at(db, path):
+    """(id, plays) of the entries at `path`."""
+    return query(db, f"""SELECT library.id, timesplayed FROM library
+                         JOIN track_locations ON track_locations.id = library.location
+                         WHERE track_locations.location = '{path}'""")
 
 
 def location_of(db, id):
@@ -280,20 +288,20 @@ def location_of(db, id):
 
 
 def test_relocate_finds_moved_file_by_name_and_duration(db, mixxx_db, library, tmp_path):
-    library(20, "old/a/song.flac", exists=False)
+    library(20, "old/a/song.flac", exists=False, plays=1)
     library(21, "new/b/song.flac", title="other tags")
     library(22, "new/a/song.flac", title="other tags")        # path ends most alike
     library(23, "new/c/a/song.flac", duration=250.0)          # different duration
     assert mixxx_db("relocate") == 0
-    assert location_of(db, 20) == str(tmp_path / "new/a/song.flac")
+    assert entries_at(db, tmp_path / "new/a/song.flac") == [(20, 1)]
 
 
 def test_relocate_falls_back_to_artist_and_title(db, mixxx_db, library, tmp_path):
-    library(30, "old/Song.flac", artist="DJ", title="Song", exists=False)
+    library(30, "old/Song.flac", artist="DJ", title="Song", exists=False, plays=1)
     library(31, "elsewhere/song-missing.flac", artist="dj", title="SONG", exists=False)
     library(32, "renamed/01 song.mp3", artist="dj", title="song")
     assert mixxx_db("relocate") == 0
-    assert location_of(db, 30) == str(tmp_path / "renamed/01 song.mp3")
+    assert entries_at(db, tmp_path / "renamed/01 song.mp3") == [(30, 1)]
 
 
 def test_relocate_leaves_unavailable_folders_alone(db, mixxx_db, library, tmp_path):
@@ -335,7 +343,7 @@ def test_audit_reports_losses(db, mixxx_db, capsys):
 
 def test_relocate_matches_retagged_titles(db, mixxx_db, library, tmp_path):
     library(50, "old/1. Crawler (Original Mix).mp3", artist="Brtinzz",
-            title="Crawler (Original Mix)", duration=322.5, exists=False)
+            title="Crawler (Original Mix)", duration=322.5, exists=False, plays=1)
     library(51, "new/01 Brtinzz - Crawler (Original Mix).flac", artist="BRTINZZ",
             title="Brtinzz - Crawler (Original mix)", duration=322.4)
     library(52, "new/06 Brtinzz - Crawler (Luis Miranda Remix).flac", artist="Brtinzz",
@@ -343,7 +351,7 @@ def test_relocate_matches_retagged_titles(db, mixxx_db, library, tmp_path):
     library(53, "other/Crawler (Original Mix) edit.flac", artist="Brtinzz",
             title="Crawler (Original Mix)", duration=200.0)
     assert mixxx_db("relocate") == 0
-    assert location_of(db, 50) == str(tmp_path / "new/01 Brtinzz - Crawler (Original Mix).flac")
+    assert entries_at(db, tmp_path / "new/01 Brtinzz - Crawler (Original Mix).flac") == [(50, 1)]
 
 
 @pytest.mark.parametrize("old, new", [
@@ -352,11 +360,12 @@ def test_relocate_matches_retagged_titles(db, mixxx_db, library, tmp_path):
     (("Massa Nera", "Lavender ft. Tony"), ("Massa Nera", "Lavender")),
 ])
 def test_relocate_matches_similar_tags(db, mixxx_db, library, tmp_path, old, new):
-    library(60, "old/track.wav", artist=old[0], title=old[1], duration=215.29, exists=False)
+    library(60, "old/track.wav", artist=old[0], title=old[1], duration=215.29, exists=False,
+            plays=1)
     library(61, "new/renamed.flac", artist=new[0], title=new[1], duration=215.3)
     library(62, "new/other.flac", artist="DJ Illaminara", title=old[1], duration=215.3)
     assert mixxx_db("relocate") == 0
-    assert location_of(db, 60) == str(tmp_path / "new/renamed.flac")
+    assert entries_at(db, tmp_path / "new/renamed.flac") == [(60, 1)]
 
 
 def test_audit_follows_retagged_tracks_through_relocate_and_dedup(db, mixxx_db, library, capsys):
@@ -376,3 +385,16 @@ def test_audit_follows_retagged_tracks_through_relocate_and_dedup(db, mixxx_db, 
     assert query(db, "SELECT id FROM library WHERE id IN (70, 71)") == [(71,)]
     assert mixxx_db("audit", "3") == 0
     assert "nothing lost" in capsys.readouterr().out
+
+
+def test_repath_merges_with_the_entry_at_the_new_location(db, mixxx_db, library, monkeypatch, tmp_path):
+    old, new = tmp_path / "old", tmp_path / "new"
+    monkeypatch.setattr(repath, "TRANSFORMS", [(str(old), str(new))])
+    library(80, "old/song.flac", exists=False, plays=2)   # moved away
+    library(81, "new/song.flac")                          # Mixxx's new entry
+    with closing(sqlite3.connect(db)) as con:
+        con.execute("INSERT INTO cues (track_id, type, position, hotcue) VALUES (80, 1, 300, 0)")
+        con.commit()
+    assert mixxx_db("repath") == 0
+    assert entries_at(db, new / "song.flac") == [(80, 2)]
+    assert query(db, "SELECT track_id, hotcue FROM cues") == [(80, 0)]

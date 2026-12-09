@@ -3,8 +3,8 @@
 After moving files, Mixxx does not always realize that the old and the new
 location are the same file.  For every location under an old prefix whose
 counterpart under the new prefix is also in the library, the library entry is
-moved to the new location and the old location is dropped.  Run `dedup`
-afterwards to merge the resulting duplicates.
+moved to the new location and the old location is dropped, and the entry is
+merged with the one Mixxx created for the new location, as `dedup` does.
 
 The new locations must already be in the library: rescan it in Mixxx after
 moving files and before running this.  Missing files that no rule could move
@@ -13,6 +13,8 @@ are listed once at the end.
 
 import logging
 import pathlib
+
+from mixxx_db_tools.commands.dedup import merge_at
 
 logger = logging.getLogger(__name__)
 
@@ -97,9 +99,10 @@ def configure(parser):
 def run(ctx, args):
     with ctx.modify() as db:
         missing = set()
+        moved_to = []
         for old_prefix, new_prefix in TRANSFORMS:
             logger.info("moving %s to %s", old_prefix, new_prefix)
-            missing |= repath(db, old_prefix, new_prefix)
+            missing |= repath(db, old_prefix, new_prefix, moved_to)
 
         # Several rules can share an old prefix, so a file one rule misses
         # may be moved by a later one; moved locations are gone from
@@ -114,11 +117,14 @@ def run(ctx, args):
             logger.info("no replacement for: %s", location)
         if unresolved:
             logger.warning("%d missing files have no replacement", len(unresolved))
+        logger.info("moved %d locations, merged %d duplicates",
+                    len(moved_to), merge_at(db, moved_to))
 
 
-def repath(db, old_prefix, new_prefix):
-    """Move entries from `old_prefix` to `new_prefix` and return the old
-    locations that are missing on disk and have no counterpart."""
+def repath(db, old_prefix, new_prefix, moved_to):
+    """Move entries from `old_prefix` to `new_prefix`, adding the new
+    location ids to `moved_to`, and return the old locations that are
+    missing on disk and have no counterpart."""
     missing = set()
     # Fetch everything first: the loop deletes from the table being scanned.
     matches = db.execute('''
@@ -133,6 +139,7 @@ def repath(db, old_prefix, new_prefix):
         if new_id:
             new_id, = new_id
             logger.info("moving from %s to %s", location, new_location)
+            moved_to.append(new_id)
             db.execute('''
               UPDATE library SET location=? WHERE location=?
             ''', (new_id, id))

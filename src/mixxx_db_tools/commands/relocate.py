@@ -8,15 +8,17 @@ rules in `mixxx_db_tools.tracks`: same file name and duration, then same
 tags and duration, then similar tags (re-tagged downloads) and duration, and
 as a last resort same tags at any duration, which can be another version.
 
-The entry is then pointed at that file, so two entries share it: run `dedup`
-afterwards to merge them.  Entries under a library folder that is not
-available (e.g. an unplugged drive) are left alone.
+The entry is then pointed at that file and merged with the entry already
+there, as `dedup` does: the cues, plays and playlist entries of both are kept.
+Entries under a library folder that is not available (e.g. an unplugged
+drive) are left alone.
 """
 
 import logging
 import os
 import sqlite3
 
+from mixxx_db_tools.commands.dedup import merge_at
 from mixxx_db_tools.tracks import Index
 
 logger = logging.getLogger(__name__)
@@ -41,7 +43,8 @@ def run(ctx, args):
         exists = {p: os.path.exists(p) for p in {e["path"] for e in entries}}
         index = Index(e for e in entries if exists[e["path"]])
         missing = [e for e in entries if not exists[e["path"]]]
-        skipped = relocated = 0
+        skipped = 0
+        relocated = []
         for e in missing:
             if any(e["path"].startswith(d) for d in unavailable):
                 skipped += 1
@@ -54,12 +57,11 @@ def run(ctx, args):
             db.execute('''
               UPDATE library SET location=? WHERE id=?
             ''', (match["location"], e["id"]))
-            relocated += 1
+            relocated.append(match["location"])
 
         for d in unavailable:
             logger.warning("library folder not available: %s", d)
+        merged = merge_at(db, relocated)
         logger.info("relocated %d of %d missing entries (%d skipped in "
-                    "unavailable folders)", relocated, len(missing), skipped)
-        if relocated:
-            logger.info("run `mixxx-db dedup` to merge the entries that now "
-                        "share a file")
+                    "unavailable folders), merged %d duplicates",
+                    len(relocated), len(missing), skipped, merged)

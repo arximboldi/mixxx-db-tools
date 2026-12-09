@@ -17,6 +17,7 @@ mixxx-db dedup             # fix ~/.mixxx/mixxxdb.sqlite in place
 mixxx-db backups           # list backups, newest first
 mixxx-db restore           # bring back the newest backup
 mixxx-db restore 3         # ... or the third newest
+mixxx-db audit 5           # check nothing was lost since backup 5
 ```
 
 Commands work directly on `~/.mixxx/mixxxdb.sqlite`; pass `--db PATH`

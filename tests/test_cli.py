@@ -13,12 +13,13 @@ SCHEMA = '''
 CREATE TABLE track_locations (id INTEGER PRIMARY KEY, location TEXT, fs_deleted INTEGER DEFAULT 0);
 CREATE TABLE library (id INTEGER PRIMARY KEY, location INTEGER, artist TEXT, title TEXT,
                       bpm REAL, cuepoint REAL, timesplayed INTEGER, rating INTEGER,
-                      duration REAL DEFAULT 0);
+                      duration REAL DEFAULT 0, key TEXT);
 CREATE TABLE directories (directory TEXT UNIQUE);
 CREATE TABLE Playlists (id INTEGER PRIMARY KEY, name TEXT, position INTEGER, hidden INTEGER DEFAULT 0,
                         date_created TEXT, date_modified TEXT);
 CREATE TABLE PlaylistTracks (id INTEGER PRIMARY KEY, playlist_id INTEGER, track_id INTEGER,
                              position INTEGER, pl_datetime_added TEXT);
+CREATE TABLE crates (id INTEGER PRIMARY KEY, name TEXT);
 CREATE TABLE crate_tracks (crate_id INTEGER, track_id INTEGER);
 CREATE TABLE cues (id INTEGER PRIMARY KEY, track_id INTEGER, type INTEGER DEFAULT 0,
                    position INTEGER DEFAULT -1, length INTEGER DEFAULT 0,
@@ -302,3 +303,30 @@ def test_relocate_leaves_unavailable_folders_alone(db, mixxx_db, library, tmp_pa
     library(41, "local/song.flac")
     assert mixxx_db("relocate") == 0
     assert location_of(db, 40) == str(tmp_path / "drive/song.flac")
+
+
+def test_audit_finds_nothing_lost_after_dedup(db, mixxx_db, capsys):
+    with closing(sqlite3.connect(db)) as con:
+        con.execute("INSERT INTO cues (track_id, type, position, hotcue) VALUES (10, 1, 300, 0)")
+        con.commit()
+    assert mixxx_db("dedup") == 0
+    assert mixxx_db("audit") == 0
+    assert "nothing lost" in capsys.readouterr().out
+
+
+def test_audit_reports_losses(db, mixxx_db, capsys):
+    with closing(sqlite3.connect(db)) as con:
+        con.execute("INSERT INTO cues (track_id, type, position, hotcue) VALUES (11, 1, 300, 0)")
+        con.commit()
+    assert mixxx_db("backup") == 0
+    with closing(sqlite3.connect(db)) as con:
+        con.executescript('''
+          DELETE FROM cues;
+          DELETE FROM PlaylistTracks;
+          UPDATE library SET timesplayed = 0, rating = 0;
+        ''')
+        con.commit()
+    assert mixxx_db("audit") == 1
+    out = capsys.readouterr().out
+    for kind in ["playlist entry removed", "cue lost", "plays lost", "rating lost"]:
+        assert f"  {kind}: " in out.split("== summary")[1], kind

@@ -6,6 +6,7 @@ its arguments and `run(ctx, args)` to do the work with a
 """
 
 from mixxx_db_tools.commands import (
+    audit,
     backup,
     backups,
     dedup,
@@ -22,6 +23,7 @@ COMMANDS = {
     "backup": backup,
     "backups": backups,
     "restore": restore,
+    "audit": audit,
     "dedup": dedup,
     "forget": forget,
     "repath": repath,
